@@ -1,0 +1,15 @@
+[package]
+name = "heapfuse"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "A bounded, byte-backed managed heap for embedded runtimes"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "heapfuse-demo"
+path = "src/bin/demo.rs"
+
