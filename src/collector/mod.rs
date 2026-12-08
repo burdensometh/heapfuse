@@ -6,8 +6,9 @@ use std::collections::BTreeSet;
 
 use crate::{
     barrier::RememberedSet,
+    finalizer::FinalizationReport,
     heap::Arena,
-    Error, Generation, Handle, Location, Result, Runtime, SpaceStats, WeakEvent,
+    Error, Generation, Handle, Location, Result, Runtime, SpaceStats, WeakClearReason, WeakEvent,
 };
 
 pub use controller::{Controller, ControllerConfig, ControllerStats, CycleSample, Recommendation, Trigger};
@@ -131,8 +132,13 @@ pub struct CollectionReport {
     pub after: SpaceStats,
     pub traced: Vec<Handle>,
     pub retired: Vec<Handle>,
+    /// Handles that were in the unreachable set but survived because a
+    /// finalizer re-rooted them or re-rooted a strong predecessor.
+    pub resurrected: Vec<Handle>,
     pub promoted: Vec<Handle>,
     pub weak_cleared: Vec<WeakEvent>,
+    /// One entry per one-shot finalizer invoked in this round, in execution order.
+    pub finalizations: Vec<FinalizationReport>,
     pub relocation: Option<RelocationReport>,
     pub mark_work: MarkWork,
 }
@@ -189,8 +195,10 @@ impl Runtime {
         self.apply_compaction(&plan)
     }
 
-    /// A safepoint owns a transaction over arena, remembered edges, and weak
-    /// events. Build all next-state components before replacing live state.
+    /// A safepoint owns a transaction over arena, roots, remembered edges,
+    /// weak events, and one-shot finalizers. Build all next-state components
+    /// before replacing live state. A finalizer error aborts before publication
+    /// so every observable state component stays as it was.
     pub fn collect(&mut self, options: CollectionOptions) -> Result<CollectionReport> {
         let revision = self.next_revision()?;
         let collection = self.collection.checked_add(1).ok_or(Error::IdExhausted("collection"))?;
@@ -198,20 +206,59 @@ impl Runtime {
         let mark = marking::trace(&self.arena, &self.roots, &self.remembered, options.kind)?;
         options.checkpoint(FaultPoint::AfterMark)?;
 
-        let retired: BTreeSet<_> = self.arena.objects().filter_map(|object| {
-            let collects_object = options.kind == CollectionKind::Full || object.generation == Generation::Young;
+        let major = options.kind == CollectionKind::Full;
+        let retiring: BTreeSet<_> = self.arena.objects().filter_map(|object| {
+            let collects_object = major || object.generation == Generation::Young;
             (collects_object && !mark.handles.contains(&object.handle)).then_some(object.handle)
         }).collect();
 
+        // One-shot finalizers are a major-collection mechanism. Due invocations
+        // are ordered by target handle so rounds are deterministic.
+        let due = if major { self.finalizers.due(&retiring) } else { Vec::new() };
+        let due_handles: BTreeSet<Handle> = due.iter().map(|(_, handle)| *handle).collect();
+
+        // Stage every mutable component; publication happens only after the
+        // whole round succeeds.
         let mut arena = self.arena.clone();
-        for &handle in &retired {
+        let mut roots = self.roots.clone();
+        let mut weak = self.weak.clone();
+
+        // Weak slots of retiring targets are cleared before any finalizer
+        // observes the heap. Finalizable targets are tagged Finalized; the
+        // rest keep the ordinary retirement cause.
+        let weak_cleared = weak.clear_targets(&retiring, collection, |handle| {
+            if due_handles.contains(handle) {
+                WeakClearReason::Finalized
+            } else {
+                WeakClearReason::Retired
+            }
+        });
+
+        let mut finalizations = Vec::new();
+        if !due.is_empty() {
+            finalizations = self.finalizers.run_due(&due, &arena, &weak, &mut roots)?;
+        }
+
+        // A finalizer may have staged fresh roots. Re-trace the staged heap from
+        // the complete root table so a re-rooted target and its strong
+        // successors are excluded from retirement.
+        let live_after_finalizers = if finalizations.iter().any(|report| !report.roots.is_empty()) {
+            marking::trace(&arena, &roots, &RememberedSet::default(), CollectionKind::Full)?
+                .handles
+        } else {
+            mark.handles.clone()
+        };
+        let mut final_retired = retiring.clone();
+        final_retired.retain(|handle| !live_after_finalizers.contains(handle));
+
+        for &handle in &final_retired {
             arena.retire(handle)?;
         }
         options.checkpoint(FaultPoint::AfterRetirement)?;
         let promoted = age_young(&mut arena, &mark.handles, self.config.promotion_age)?;
         let relocation = if options.compact {
             let before = arena.stats();
-            let plan = MovePlan::packed(self.id, self.revision, &arena, &self.roots.fixed())?;
+            let plan = MovePlan::packed(self.id, self.revision, &arena, &roots.fixed())?;
             arena.apply_layout(&plan.placements)?;
             Some(RelocationReport {
                 before,
@@ -227,10 +274,9 @@ impl Runtime {
         options.checkpoint(FaultPoint::AfterLayout)?;
 
         let remembered = RememberedSet::rebuild(&arena);
-        let mut weak = self.weak.clone();
-        let weak_cleared = weak.clear_retired(&retired, collection);
         options.checkpoint(FaultPoint::BeforePublish)?;
 
+        let resurrected: Vec<Handle> = retiring.difference(&final_retired).copied().collect();
         let report = CollectionReport {
             kind: options.kind,
             collection,
@@ -239,13 +285,25 @@ impl Runtime {
             before,
             after: arena.stats(),
             traced: mark.handles.into_iter().collect(),
-            retired: retired.into_iter().collect(),
+            retired: final_retired.iter().copied().collect(),
+            resurrected,
             promoted,
             weak_cleared,
+            finalizations,
             relocation,
             mark_work: mark.work,
         };
+
+        // Commit the transaction. Ran finalizers are consumed (one-shot);
+        // registrations whose targets a young sweep retired are dropped with
+        // their objects.
+        if !due.is_empty() {
+            self.finalizers.consume(due.iter().map(|(id, _)| *id));
+        } else if !major {
+            self.finalizers.remove_targets(&final_retired);
+        }
         self.arena = arena;
+        self.roots = roots;
         self.remembered = remembered;
         self.weak = weak;
         self.revision = revision;

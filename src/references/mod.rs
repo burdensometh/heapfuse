@@ -23,6 +23,49 @@ impl fmt::Display for WeakId {
 pub struct WeakInfo {
     pub id: WeakId,
     pub target: Option<Handle>,
+    /// Why the slot is currently empty. `None` means the observer is live and
+    /// points at [`WeakInfo::target`].
+    pub clear_reason: Option<WeakClearReason>,
+}
+
+/// Why a weak slot was cleared. The weak list uses this to separate
+/// finalization-driven clearing from ordinary retirement and manual release.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum WeakClearReason {
+    /// The exact target was retired by a collection without a finalizer
+    /// resurrecting it.
+    Retired,
+    /// Cleared while a registered one-shot finalizer was observing, before the
+    /// finalizer ran. Even if the finalizer re-roots the target, the slot
+    /// stays empty and the clear event is published exactly once.
+    Finalized,
+    /// The host explicitly detached the observer by re-targeting it to `None`.
+    Manual,
+}
+
+impl WeakClearReason {
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::Retired => "retired",
+            Self::Finalized => "finalized",
+            Self::Manual => "manual",
+        }
+    }
+
+    pub fn from_wire(token: &str) -> Option<Self> {
+        match token {
+            "retired" => Some(Self::Retired),
+            "finalized" => Some(Self::Finalized),
+            "manual" => Some(Self::Manual),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for WeakClearReason {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(self.as_wire())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,13 +73,22 @@ pub struct WeakEvent {
     pub id: WeakId,
     pub former_target: Handle,
     pub collection: u64,
+    /// Cause of this clear. Collection events never carry [`WeakClearReason::Manual`];
+    /// manual detachment updates the weak list but emits no event.
+    pub reason: WeakClearReason,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct WeakBinding {
+    pub target: Option<Handle>,
+    pub reason: Option<WeakClearReason>,
 }
 
 /// Observers remain registered after clearing. The inverse index lets
 /// collection find observers from the exact set of retired handles.
 #[derive(Clone, Default)]
 pub(crate) struct WeakTable {
-    entries: BTreeMap<WeakId, Option<Handle>>,
+    entries: BTreeMap<WeakId, WeakBinding>,
     by_target: BTreeMap<Handle, BTreeSet<WeakId>>,
     pending: VecDeque<WeakEvent>,
     next: u64,
@@ -46,13 +98,17 @@ impl WeakTable {
     fn register(&mut self, target: Handle) -> Result<WeakId> {
         self.next = self.next.checked_add(1).ok_or(Error::IdExhausted("weak reference"))?;
         let id = WeakId(self.next);
-        self.entries.insert(id, Some(target));
+        self.entries.insert(id, WeakBinding { target: Some(target), reason: None });
         self.by_target.entry(target).or_default().insert(id);
         Ok(id)
     }
 
-    fn target(&self, id: WeakId) -> Result<Option<Handle>> {
-        self.entries.get(&id).copied().ok_or(Error::UnknownWeak(id))
+    pub(crate) fn target(&self, id: WeakId) -> Result<Option<Handle>> {
+        self.entries.get(&id).map(|binding| binding.target).ok_or(Error::UnknownWeak(id))
+    }
+
+    pub(crate) fn clear_reason(&self, id: WeakId) -> Option<WeakClearReason> {
+        self.entries.get(&id).and_then(|binding| binding.reason)
     }
 
     fn unlink(&mut self, id: WeakId, target: Handle) {
@@ -73,30 +129,44 @@ impl WeakTable {
             if let Some(target) = next {
                 self.by_target.entry(target).or_default().insert(id);
             }
-            self.entries.insert(id, next);
+            // Explicitly re-targeting to no target is a manual release; binding
+            // to a live handle clears any previous clear reason and shows the
+            // new target again.
+            let reason = match next {
+                None => Some(WeakClearReason::Manual),
+                Some(_) => None,
+            };
+            self.entries.insert(id, WeakBinding { target: next, reason });
         }
         Ok(previous)
     }
 
     fn remove(&mut self, id: WeakId) -> Result<Option<Handle>> {
-        let previous = self.entries.remove(&id).ok_or(Error::UnknownWeak(id))?;
-        if let Some(target) = previous {
+        let binding = self.entries.remove(&id).ok_or(Error::UnknownWeak(id))?;
+        if let Some(target) = binding.target {
             self.unlink(id, target);
         }
-        Ok(previous)
+        Ok(binding.target)
     }
 
-    pub(crate) fn clear_retired(
+    /// Clear every observer bound to a handle in `targets`, tagging each clear
+    /// with the reason supplied by the caller (finalization versus ordinary
+    /// retirement). Events are sorted by weak identity and appended to the
+    /// pending queue in that order so the event history stays ordered within a
+    /// collection.
+    pub(crate) fn clear_targets(
         &mut self,
-        retired: &BTreeSet<Handle>,
+        targets: &BTreeSet<Handle>,
         collection: u64,
+        reason_for: impl Fn(&Handle) -> WeakClearReason,
     ) -> Vec<WeakEvent> {
         let mut cleared = Vec::new();
-        for &target in retired {
+        for &target in targets {
             if let Some(ids) = self.by_target.remove(&target) {
+                let reason = reason_for(&target);
                 for id in ids {
-                    self.entries.insert(id, None);
-                    cleared.push(WeakEvent { id, former_target: target, collection });
+                    self.entries.insert(id, WeakBinding { target: None, reason: Some(reason) });
+                    cleared.push(WeakEvent { id, former_target: target, collection, reason });
                 }
             }
         }
@@ -106,7 +176,11 @@ impl WeakTable {
     }
 
     pub(crate) fn entries(&self) -> impl Iterator<Item = WeakInfo> + '_ {
-        self.entries.iter().map(|(&id, &target)| WeakInfo { id, target })
+        self.entries.iter().map(|(&id, binding)| WeakInfo {
+            id,
+            target: binding.target,
+            clear_reason: binding.reason,
+        })
     }
 
     pub(crate) fn events(&self) -> impl Iterator<Item = WeakEvent> + '_ {
@@ -120,8 +194,8 @@ impl WeakTable {
 
     pub(crate) fn validate(&self) -> Result<()> {
         let mut expected: BTreeMap<Handle, BTreeSet<WeakId>> = BTreeMap::new();
-        for (&id, &target) in &self.entries {
-            if let Some(target) = target {
+        for (&id, binding) in &self.entries {
+            if let Some(target) = binding.target {
                 expected.entry(target).or_default().insert(id);
             }
         }

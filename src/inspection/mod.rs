@@ -10,7 +10,9 @@ mod retention;
 
 use std::{collections::BTreeMap, ops::Range};
 
-use crate::{barrier::RememberedEdge, Config, Handle, Location, ObjectInfo, Result, Runtime};
+use crate::{
+    barrier::RememberedEdge, Config, Handle, Location, ObjectInfo, Result, Runtime, WeakClearReason,
+};
 
 pub use components::{Component, Components};
 pub use diff::{ByteChange, EdgeChange, ObjectChange, SlotReuse, SnapshotDelta, ValueChange};
@@ -55,6 +57,7 @@ pub struct PinImage {
 pub struct WeakImage {
     pub id: u64,
     pub target: Option<Handle>,
+    pub clear_reason: Option<WeakClearReason>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -62,6 +65,7 @@ pub struct EventImage {
     pub id: u64,
     pub former_target: Handle,
     pub collection: u64,
+    pub reason: WeakClearReason,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -117,11 +121,13 @@ impl Runtime {
             weak: self.weak.entries().map(|entry| WeakImage {
                 id: entry.id.value(),
                 target: entry.target,
+                clear_reason: entry.clear_reason,
             }).collect(),
             events: self.weak.events().map(|event| EventImage {
                 id: event.id.value(),
                 former_target: event.former_target,
                 collection: event.collection,
+                reason: event.reason,
             }).collect(),
             remembered: self.remembered.edges().collect(),
             free: self.arena.free_ranges().collect(),
@@ -226,11 +232,18 @@ impl Snapshot {
         let mut previous = None;
         for event in &self.events {
             let key = (event.collection, event.id);
+            // A finalization clear happens before the finalizer runs; the
+            // finalizer may re-root the exact same handle, so its former target
+            // can legitimately still be present. The event's own reason records
+            // the cause even if the observer is later re-bound. Ordinary
+            // retirement events must name an absent handle.
+            let former_still_present = self.objects.contains_key(&event.former_target);
+            let resurrection_clear = event.reason == WeakClearReason::Finalized;
             if event.id == 0
                 || event.collection == 0
                 || event.collection > self.collection
                 || previous.is_some_and(|previous| previous >= key)
-                || self.objects.contains_key(&event.former_target)
+                || (former_still_present && !resurrection_clear)
             {
                 issues.push(format!("invalid weak event {event:?}"));
             }

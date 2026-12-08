@@ -1,6 +1,9 @@
 use std::{collections::BTreeMap, fmt::Write, str::{FromStr, SplitAsciiWhitespace}};
 
-use crate::{barrier::RememberedEdge, Config, Error, Generation, Handle, Location, ObjectInfo, Result};
+use crate::{
+    barrier::RememberedEdge, Config, Error, Generation, Handle, Location, ObjectInfo, Result,
+    WeakClearReason,
+};
 
 use super::{EventImage, ObjectImage, PinImage, RootImage, ScopeImage, Snapshot, WeakImage};
 
@@ -94,10 +97,22 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> String {
         ).unwrap();
     }
     for entry in &snapshot.weak {
-        writeln!(output, "W {} {}", entry.id, display_option(entry.target)).unwrap();
+        write!(output, "W {} {}", entry.id, display_option(entry.target)).unwrap();
+        if let Some(reason) = entry.clear_reason {
+            write!(output, " {}", reason.as_wire()).unwrap();
+        }
+        output.push('\n');
     }
     for event in &snapshot.events {
-        writeln!(output, "E {} {} {}", event.id, event.former_target, event.collection).unwrap();
+        writeln!(
+            output,
+            "E {} {} {} {}",
+            event.id,
+            event.former_target,
+            event.collection,
+            event.reason.as_wire()
+        )
+        .unwrap();
     }
     for edge in &snapshot.remembered {
         writeln!(output, "M {} {} {}", edge.source, edge.slot, edge.target).unwrap();
@@ -234,15 +249,31 @@ impl Decoder {
                 target: line.read("target")?,
                 location: line.extent()?,
             }),
-            "W" => self.snapshot.weak.push(WeakImage {
-                id: line.read("weak identity")?,
-                target: line.optional("target")?,
-            }),
-            "E" => self.snapshot.events.push(EventImage {
-                id: line.read("weak identity")?,
-                former_target: line.read("former target")?,
-                collection: line.read("collection number")?,
-            }),
+            "W" => {
+                let id = line.read("weak identity")?;
+                let target = line.optional("target")?;
+                let clear_reason = match line.fields.next() {
+                    None => None,
+                    Some(token) => Some(
+                        WeakClearReason::from_wire(token)
+                            .ok_or_else(|| line.error(format!("invalid weak clear reason {token:?}")))?,
+                    ),
+                };
+                self.snapshot.weak.push(WeakImage { id, target, clear_reason });
+            }
+            "E" => {
+                let id = line.read("weak identity")?;
+                let former_target = line.read("former target")?;
+                let collection = line.read("collection number")?;
+                // Older HEAPFUSE/1 event lines omit the cause; every such event
+                // was an ordinary retirement clear.
+                let reason = match line.fields.next() {
+                    None => WeakClearReason::Retired,
+                    Some(token) => WeakClearReason::from_wire(token)
+                        .ok_or_else(|| line.error(format!("invalid weak event reason {token:?}")))?,
+                };
+                self.snapshot.events.push(EventImage { id, former_target, collection, reason });
+            }
             "M" => self.snapshot.remembered.push(RememberedEdge {
                 source: line.read("source")?,
                 slot: line.read("edge slot")?,

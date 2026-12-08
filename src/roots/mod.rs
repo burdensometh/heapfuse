@@ -55,14 +55,14 @@ pub struct ClosedScope {
     pub roots: Vec<RootId>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Scope {
     parent: Option<ScopeId>,
     members: BTreeSet<RootId>,
     children: BTreeSet<ScopeId>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct RootTable {
     roots: BTreeMap<RootId, RootInfo>,
     scopes: BTreeMap<ScopeId, Scope>,

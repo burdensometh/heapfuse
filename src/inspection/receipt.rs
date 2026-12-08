@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{collector::Move, CollectionKind, CollectionReport, Generation, Handle, Location};
+use crate::{
+    collector::Move, CollectionKind, CollectionReport, Generation, Handle, Location,
+    WeakClearReason,
+};
 
 use super::{EventImage, Snapshot, WeakImage};
 
@@ -75,7 +78,13 @@ impl Expectations {
         for observer in &mut observers {
             if let Some(former_target) = observer.target.filter(|target| reachability.unreachable.contains(target)) {
                 observer.target = None;
-                events.push(EventImage { id: observer.id, former_target, collection });
+                observer.clear_reason = Some(WeakClearReason::Retired);
+                events.push(EventImage {
+                    id: observer.id,
+                    former_target,
+                    collection,
+                    reason: WeakClearReason::Retired,
+                });
             }
         }
         events.sort_unstable_by_key(|event| event.id);
@@ -233,6 +242,7 @@ impl Snapshot {
             id: event.id.value(),
             former_target: event.former_target,
             collection: event.collection,
+            reason: event.reason,
         }).collect();
         audit.require(expected.events == observed_events, ReceiptIssue::ClearedEvents);
         let pending: Vec<_> = self.events.iter().chain(&expected.events).copied().collect();

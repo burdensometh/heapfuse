@@ -56,6 +56,56 @@ objects, compares space and move receipts, and detects disagreement with the
 remembered index. The `HEAPFUSE/1` text format serializes observations for
 offline inspection.
 
+## One-shot finalizers and resurrection
+
+An object can carry a single one-shot finalizer via
+`Runtime::register_finalizer` (a `Send` closure) or
+`Runtime::register_finalizer_trait` (a stateful `Finalizer`). At a full
+(major) collection, after marking, an unreachable object with a pending
+finalizer is left intact while its weak references are cleared first and
+tagged `WeakClearReason::Finalized`. The finalizer observes that already-cleared
+state through `FinalizeContext` (its target bytes and strong edges are still
+readable) and may call `reroot(scope)` to request a fresh strong root. The
+collector re-traces the staged heap from the new roots, so the re-rooted
+object and every strong successor it reaches survive. The cleared weak slots
+stay `None` even after resurrection, and each clear publishes its event
+exactly once.
+
+The weak list returned by `Runtime::weak_entries` carries
+`WeakInfo.clear_reason`: `Finalized` for finalization clears, `Retired` for
+ordinary collection retirement, and `Manual` for `retarget_weak(id, None)`.
+Re-targeting an observer to a live handle (`retarget_weak`) shows the new
+target and clears the reason.
+
+Each round is one transaction. If a finalizer returns `FinalizerError`,
+`collect` returns `Error::Finalizer` and publishes nothing: object bytes,
+roots, weak entries, and the pending event queue are unchanged, the
+registration stays pending, and the next collection invokes the finalizer
+again. A finalizer that completes a committed round is consumed; a
+resurrected object that later loses all roots is collected without running
+the same finalizer a second time.
+
+Concrete entry points for the ordering, failure-retry, and resurrection
+readback checks:
+
+```sh
+cargo test --frozen --test finalizers
+cargo run --frozen --quiet --bin heapfuse-demo -- finalize
+cargo run --frozen --quiet --bin heapfuse-demo -- finalize-retry
+```
+
+`tests/finalizers.rs` maps the requirements to named checks:
+`finalizer_reroot_orders_weak_clears_before_observation_and_reads_back`
+(ordering plus post-resurrection readback),
+`finalizer_failure_rolls_back_everything_and_retries` and
+`finalizer_error_after_staging_reroot_discards_the_root_and_retries`
+(atomic failure and retry), and
+`resurrected_object_runs_same_finalizer_only_once_after_root_loss`
+(one-shot guarantee after root loss), alongside weak-reason/rebind,
+multi-finalizer ordering, and compacting-readback tests. The demo modes print
+the ordered observation/reroot/rollback transcript and fail (non-zero exit) if
+any self-check fails.
+
 ## Build and run
 
 Use Rust and Cargo 1.85.1 on Linux for reproducible baseline checks. The crate

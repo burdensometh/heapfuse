@@ -7,6 +7,7 @@
 
 pub mod barrier;
 pub mod collector;
+pub mod finalizer;
 pub mod heap;
 pub mod inspection;
 pub mod references;
@@ -16,8 +17,12 @@ use std::{error::Error as StdError, fmt};
 
 pub use barrier::{Batch, MutationReceipt, RememberedEdge};
 pub use collector::{CollectionKind, CollectionOptions, CollectionReport, FaultPoint, MovePlan};
+pub use finalizer::{
+    FinalizationReport, Finalizer, FinalizerError, FinalizerFailure, FinalizerId, FinalizerInfo,
+    FinalizeContext,
+};
 pub use heap::{Allocation, Generation, Handle, Location, ObjectInfo, SpaceStats};
-pub use references::{WeakEvent, WeakId};
+pub use references::{WeakClearReason, WeakEvent, WeakId, WeakInfo};
 pub use roots::{PinId, RootId, ScopeId};
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -55,6 +60,7 @@ pub enum Error {
     IdExhausted(&'static str),
     StalePlan,
     Injected(FaultPoint),
+    Finalizer(finalizer::FinalizerFailure),
     Invariant(String),
     InvalidSnapshot {
         line: usize,
@@ -89,6 +95,7 @@ impl fmt::Display for Error {
             Self::IdExhausted(kind) => write!(out, "{kind} identity space exhausted"),
             Self::StalePlan => write!(out, "relocation plan is stale or belongs to another heap"),
             Self::Injected(point) => write!(out, "collection interrupted at {point:?}"),
+            Self::Finalizer(failure) => write!(out, "{failure}"),
             Self::InvalidSnapshot { line, message } => write!(out, "snapshot line {line}: {message}"),
         }
     }
@@ -133,6 +140,7 @@ pub struct Runtime {
     pub(crate) roots: roots::RootTable,
     pub(crate) remembered: barrier::RememberedSet,
     pub(crate) weak: references::WeakTable,
+    pub(crate) finalizers: finalizer::FinalizerTable,
     config: Config,
     id: u64,
     revision: u64,
@@ -154,6 +162,7 @@ impl Runtime {
             roots: roots::RootTable::default(),
             remembered: barrier::RememberedSet::default(),
             weak: references::WeakTable::default(),
+            finalizers: finalizer::FinalizerTable::default(),
             config,
             id,
             revision: 0,
