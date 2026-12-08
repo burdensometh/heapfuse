@@ -2,7 +2,10 @@ use std::{collections::BTreeMap, fmt::Write, str::{FromStr, SplitAsciiWhitespace
 
 use crate::{barrier::RememberedEdge, Config, Error, Generation, Handle, Location, ObjectInfo, Result};
 
-use super::{EventImage, ObjectImage, PinImage, RootImage, ScopeImage, Snapshot, WeakImage};
+use super::{
+    ConditionalEventImage, ConditionalImage, EventImage, ObjectImage, PinImage, RootImage,
+    ScopeImage, Snapshot, WeakImage,
+};
 
 const MAGIC: &str = "HEAPFUSE/1";
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -96,8 +99,27 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> String {
     for entry in &snapshot.weak {
         writeln!(output, "W {} {}", entry.id, display_option(entry.target)).unwrap();
     }
+    for conditional in &snapshot.conditionals {
+        writeln!(
+            output,
+            "C {} {} {} {}",
+            conditional.id,
+            conditional.holder,
+            conditional.key,
+            display_option(conditional.value)
+        )
+        .unwrap();
+    }
     for event in &snapshot.events {
         writeln!(output, "E {} {} {}", event.id, event.former_target, event.collection).unwrap();
+    }
+    for event in &snapshot.conditional_events {
+        writeln!(
+            output,
+            "CE {} {} {} {} {}",
+            event.id, event.collection, event.holder, event.key, event.value
+        )
+        .unwrap();
     }
     for edge in &snapshot.remembered {
         writeln!(output, "M {} {} {}", edge.source, edge.slot, edge.target).unwrap();
@@ -206,6 +228,8 @@ impl Decoder {
                 pins: Vec::new(),
                 weak: Vec::new(),
                 events: Vec::new(),
+                conditionals: Vec::new(),
+                conditional_events: Vec::new(),
                 remembered: Vec::new(),
                 free: Vec::new(),
             },
@@ -238,10 +262,23 @@ impl Decoder {
                 id: line.read("weak identity")?,
                 target: line.optional("target")?,
             }),
+            "C" => self.snapshot.conditionals.push(ConditionalImage {
+                id: line.read("conditional identity")?,
+                holder: line.read("holder")?,
+                key: line.read("key")?,
+                value: line.optional("value")?,
+            }),
             "E" => self.snapshot.events.push(EventImage {
                 id: line.read("weak identity")?,
                 former_target: line.read("former target")?,
                 collection: line.read("collection number")?,
+            }),
+            "CE" => self.snapshot.conditional_events.push(ConditionalEventImage {
+                id: line.read("conditional identity")?,
+                collection: line.read("collection number")?,
+                holder: line.read("holder")?,
+                key: line.read("key")?,
+                value: line.read("value")?,
             }),
             "M" => self.snapshot.remembered.push(RememberedEdge {
                 source: line.read("source")?,

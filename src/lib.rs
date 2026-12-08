@@ -12,12 +12,21 @@ pub mod inspection;
 pub mod references;
 pub mod roots;
 
+#[cfg(test)]
+mod conditional_fuzz_spec;
+#[cfg(test)]
+mod conditional_spec;
+
 use std::{error::Error as StdError, fmt};
 
 pub use barrier::{Batch, MutationReceipt, RememberedEdge};
 pub use collector::{CollectionKind, CollectionOptions, CollectionReport, FaultPoint, MovePlan};
 pub use heap::{Allocation, Generation, Handle, Location, ObjectInfo, SpaceStats};
-pub use references::{WeakEvent, WeakId};
+pub use references::{
+    Conditional, ConditionalEvent, ConditionalHandle, ConditionalId, ConditionalInfo,
+    ConditionalRefInfo, ConditionalReference, ConditionalRef, ConditionalRefId, ConditionalSlot,
+    ConditionalSlotId, ConditionalSlotInfo, WeakEvent, WeakId,
+};
 pub use roots::{PinId, RootId, ScopeId};
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -41,6 +50,7 @@ pub enum Error {
     UnknownScope(ScopeId),
     UnknownPin(PinId),
     UnknownWeak(WeakId),
+    UnknownConditional(ConditionalId),
     EdgeOutOfBounds {
         source: Handle,
         slot: usize,
@@ -80,6 +90,7 @@ impl fmt::Display for Error {
             Self::UnknownScope(id) => write!(out, "unknown root scope {id}"),
             Self::UnknownPin(id) => write!(out, "unknown pin {id}"),
             Self::UnknownWeak(id) => write!(out, "unknown weak reference {id}"),
+            Self::UnknownConditional(id) => write!(out, "unknown conditional reference {id}"),
             Self::EdgeOutOfBounds { source, slot, len } => {
                 write!(out, "slot {slot} is outside {source}'s {len} edge slots")
             }
@@ -133,6 +144,7 @@ pub struct Runtime {
     pub(crate) roots: roots::RootTable,
     pub(crate) remembered: barrier::RememberedSet,
     pub(crate) weak: references::WeakTable,
+    pub(crate) conditionals: references::ConditionalTable,
     config: Config,
     id: u64,
     revision: u64,
@@ -154,6 +166,7 @@ impl Runtime {
             roots: roots::RootTable::default(),
             remembered: barrier::RememberedSet::default(),
             weak: references::WeakTable::default(),
+            conditionals: references::ConditionalTable::default(),
             config,
             id,
             revision: 0,

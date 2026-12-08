@@ -1,4 +1,12 @@
+pub mod conditional;
 pub mod feed;
+
+pub use conditional::{
+    Conditional, ConditionalEvent, ConditionalHandle, ConditionalId, ConditionalInfo,
+    ConditionalRefInfo, ConditionalReference, ConditionalRef, ConditionalRefId, ConditionalSlot,
+    ConditionalSlotId, ConditionalSlotInfo,
+};
+pub(crate) use conditional::ConditionalTable;
 
 use std::{collections::{BTreeMap, BTreeSet, VecDeque}, fmt};
 

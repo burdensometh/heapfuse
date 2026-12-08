@@ -133,6 +133,7 @@ pub struct CollectionReport {
     pub retired: Vec<Handle>,
     pub promoted: Vec<Handle>,
     pub weak_cleared: Vec<WeakEvent>,
+    pub conditional_cleared: Vec<crate::ConditionalEvent>,
     pub relocation: Option<RelocationReport>,
     pub mark_work: MarkWork,
 }
@@ -195,7 +196,13 @@ impl Runtime {
         let revision = self.next_revision()?;
         let collection = self.collection.checked_add(1).ok_or(Error::IdExhausted("collection"))?;
         let before = self.arena.stats();
-        let mark = marking::trace(&self.arena, &self.roots, &self.remembered, options.kind)?;
+        let mark = marking::trace(
+            &self.arena,
+            &self.roots,
+            &self.remembered,
+            &self.conditionals,
+            options.kind,
+        )?;
         options.checkpoint(FaultPoint::AfterMark)?;
 
         let retired: BTreeSet<_> = self.arena.objects().filter_map(|object| {
@@ -229,6 +236,8 @@ impl Runtime {
         let remembered = RememberedSet::rebuild(&arena);
         let mut weak = self.weak.clone();
         let weak_cleared = weak.clear_retired(&retired, collection);
+        let mut conditionals = self.conditionals.clone();
+        let conditional_cleared = conditionals.clear_retired(&retired, collection);
         options.checkpoint(FaultPoint::BeforePublish)?;
 
         let report = CollectionReport {
@@ -242,12 +251,14 @@ impl Runtime {
             retired: retired.into_iter().collect(),
             promoted,
             weak_cleared,
+            conditional_cleared,
             relocation,
             mark_work: mark.work,
         };
         self.arena = arena;
         self.remembered = remembered;
         self.weak = weak;
+        self.conditionals = conditionals;
         self.revision = revision;
         self.collection = collection;
         Ok(report)

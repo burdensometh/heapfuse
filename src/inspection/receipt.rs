@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{collector::Move, CollectionKind, CollectionReport, Generation, Handle, Location};
 
-use super::{EventImage, Snapshot, WeakImage};
+use super::{
+    ConditionalEventImage, ConditionalImage, EventImage, Snapshot, WeakImage,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ReceiptIssue {
@@ -29,6 +31,9 @@ pub enum ReceiptIssue {
     WeakState,
     ClearedEvents,
     EventQueue,
+    ConditionalState,
+    ConditionalEvents,
+    ConditionalEventQueue,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -57,6 +62,8 @@ struct Expectations {
     promotions: BTreeSet<Handle>,
     observers: Vec<WeakImage>,
     events: Vec<EventImage>,
+    conditionals: Vec<ConditionalImage>,
+    conditional_events: Vec<ConditionalEventImage>,
 }
 
 impl Expectations {
@@ -79,6 +86,30 @@ impl Expectations {
             }
         }
         events.sort_unstable_by_key(|event| event.id);
+
+        // Reproduce the collector's conditional reconciliation: an active
+        // slot is invalidated exactly when one of its exact identities is in
+        // the retired set, which the audit has already equated with the
+        // independent walk's unreachable set.
+        let mut conditionals = before.conditionals.clone();
+        let mut conditional_events = Vec::new();
+        for conditional in &mut conditionals {
+            let Some(value) = conditional.value else { continue };
+            let lost = reachability.unreachable.contains(&conditional.holder)
+                || reachability.unreachable.contains(&conditional.key)
+                || reachability.unreachable.contains(&value);
+            if lost {
+                conditional_events.push(ConditionalEventImage {
+                    id: conditional.id,
+                    collection,
+                    holder: conditional.holder,
+                    key: conditional.key,
+                    value,
+                });
+                conditional.value = None;
+            }
+        }
+        conditional_events.sort_unstable_by_key(|event| event.id);
         Self {
             survive: reachability.survivors,
             retire: reachability.unreachable,
@@ -86,6 +117,8 @@ impl Expectations {
             promotions,
             observers,
             events,
+            conditionals,
+            conditional_events,
         }
     }
 }
@@ -237,6 +270,29 @@ impl Snapshot {
         audit.require(expected.events == observed_events, ReceiptIssue::ClearedEvents);
         let pending: Vec<_> = self.events.iter().chain(&expected.events).copied().collect();
         audit.require(pending == after.events, ReceiptIssue::EventQueue);
+        audit.require(expected.conditionals == after.conditionals, ReceiptIssue::ConditionalState);
+        let observed_conditional_events: Vec<_> = report.conditional_cleared.iter().map(|event| {
+            ConditionalEventImage {
+                id: event.id.value(),
+                collection: event.collection,
+                holder: event.holder,
+                key: event.key,
+                value: event.value,
+            }
+        }).collect();
+        audit.require(
+            expected.conditional_events == observed_conditional_events,
+            ReceiptIssue::ConditionalEvents,
+        );
+        let conditional_pending: Vec<_> = self.conditional_events
+            .iter()
+            .chain(&expected.conditional_events)
+            .copied()
+            .collect();
+        audit.require(
+            conditional_pending == after.conditional_events,
+            ReceiptIssue::ConditionalEventQueue,
+        );
         audit
     }
 }

@@ -37,6 +37,29 @@ young object advances its age and becomes old at the configured age. Strong
 edges preserve transitively reachable targets. Weak entries clear when the
 exact target retires and publish events in collection and observer order.
 
+A conditional reference is a registered slot with three identity-bearing
+handles: `holder`, `key`, and `value`. `Runtime::register_conditional` keeps
+`value` alive only while both `holder` and `key` are live; the slot is a
+conditional strong edge to the value and never keeps the holder or the key
+alive itself. Both the collector and `Snapshot::reachability` evaluate slots
+as a least fixed point within one collection round: firing a slot marks its
+value, whose strong edges may mark a later slot's key and fulfill that
+condition in the same round. A dependency cluster with no external seed,
+including a mutual conditional cycle, is therefore reclaimed. Young cycles
+follow the existing nursery semantics and treat every old object as live, so
+old holder/key conditions can fire; full cycles judge from real roots and
+pins, so an old key that lost its roots is collected instead of staying
+alive by generation. When a sweep retires any participant of an active slot,
+the slot is invalidated (`ConditionalInfo.value` becomes `None`) and a
+`ConditionalEvent` is published. Because handles carry a reuse stamp, an
+invalidated slot cannot reactivate through a reused arena slot; only an
+explicit `retarget_conditional` with current handles rebinds it. The
+independent snapshot walk models the same fixed point, and
+`audit_collection` verifies survivor, retired, traced, promotion, conditional
+state, and event-queue equality with the actual report. The `HEAPFUSE/1`
+text format serializes slots as `C id holder key value` (value `-` when
+invalidated) and invalidation events as `CE` records.
+
 Mutations can combine byte writes and strong slot edits. Every operation is
 validated against the logical state at its position in the batch. A failed
 comparison or invalid address leaves bytes and edges unchanged. For exclusive

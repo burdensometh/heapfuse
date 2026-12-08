@@ -15,7 +15,7 @@ use crate::{barrier::RememberedEdge, Config, Handle, Location, ObjectInfo, Resul
 pub use components::{Component, Components};
 pub use diff::{ByteChange, EdgeChange, ObjectChange, SlotReuse, SnapshotDelta, ValueChange};
 pub use format::{decode_snapshot, encode_snapshot, DecodeLimits};
-pub use graph::{PathStep, Reachability, RetentionPath, Seed};
+pub use graph::{ConditionalPathStep, PathStep, Reachability, RetentionPath, Seed};
 pub use history::{FootprintPoint, History, HistoryError, Observation, ObservationId, Persistence, RetentionSeries};
 pub use layout::{Fit, Fragmentation, LayoutError};
 pub use receipt::{CollectionAudit, ReceiptIssue};
@@ -58,10 +58,28 @@ pub struct WeakImage {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ConditionalImage {
+    pub id: u64,
+    pub holder: Handle,
+    pub key: Handle,
+    /// `Some(value)` for an active slot; `None` after sweep invalidation.
+    pub value: Option<Handle>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct EventImage {
     pub id: u64,
     pub former_target: Handle,
     pub collection: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ConditionalEventImage {
+    pub id: u64,
+    pub collection: u64,
+    pub holder: Handle,
+    pub key: Handle,
+    pub value: Handle,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -75,6 +93,8 @@ pub struct Snapshot {
     pub pins: Vec<PinImage>,
     pub weak: Vec<WeakImage>,
     pub events: Vec<EventImage>,
+    pub conditionals: Vec<ConditionalImage>,
+    pub conditional_events: Vec<ConditionalEventImage>,
     pub remembered: Vec<RememberedEdge>,
     pub free: Vec<Range<usize>>,
 }
@@ -123,6 +143,19 @@ impl Runtime {
                 former_target: event.former_target,
                 collection: event.collection,
             }).collect(),
+            conditionals: self.conditionals.entries().map(|entry| ConditionalImage {
+                id: entry.id.value(),
+                holder: entry.holder,
+                key: entry.key,
+                value: entry.value,
+            }).collect(),
+            conditional_events: self.conditionals.events().map(|event| ConditionalEventImage {
+                id: event.id.value(),
+                collection: event.collection,
+                holder: event.holder,
+                key: event.key,
+                value: event.value,
+            }).collect(),
             remembered: self.remembered.edges().collect(),
             free: self.arena.free_ranges().collect(),
         }
@@ -133,6 +166,7 @@ impl Runtime {
         use crate::Error;
         self.roots.validate()?;
         self.weak.validate()?;
+        self.conditionals.validate()?;
         if !self.arena.free_is_zeroed() {
             return Err(Error::Invariant("free arena bytes contain data".into()));
         }
@@ -161,6 +195,7 @@ impl Snapshot {
         self.check_graph(&mut issues);
         self.check_roots(&mut issues);
         self.check_observers(&mut issues);
+        self.check_conditionals(&mut issues);
         issues
     }
 
@@ -233,6 +268,45 @@ impl Snapshot {
                 || self.objects.contains_key(&event.former_target)
             {
                 issues.push(format!("invalid weak event {event:?}"));
+            }
+            previous = Some(key);
+        }
+    }
+
+    fn check_conditionals(&self, issues: &mut Vec<String>) {
+        use std::collections::BTreeSet;
+        let mut ids = BTreeSet::new();
+        for conditional in &self.conditionals {
+            if conditional.id == 0 || !ids.insert(conditional.id) {
+                issues.push(format!("invalid or duplicate conditional id {}", conditional.id));
+            }
+            // Only active slots must resolve every role with an exact
+            // slot:stamp identity. A cleared slot keeps its last triple for
+            // history but is inert and may reference retired handles.
+            if let Some(value) = conditional.value {
+                for (role, handle) in [
+                    ("holder", conditional.holder),
+                    ("key", conditional.key),
+                    ("value", value),
+                ] {
+                    if !self.objects.contains_key(&handle) {
+                        issues.push(format!(
+                            "conditional {} {role} targets absent object {handle}",
+                            conditional.id
+                        ));
+                    }
+                }
+            }
+        }
+        let mut previous = None;
+        for event in &self.conditional_events {
+            let key = (event.collection, event.id);
+            if event.id == 0
+                || event.collection == 0
+                || event.collection > self.collection
+                || previous.is_some_and(|previous| previous >= key)
+            {
+                issues.push(format!("invalid conditional event {event:?}"));
             }
             previous = Some(key);
         }

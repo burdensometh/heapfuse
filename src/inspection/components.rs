@@ -54,8 +54,8 @@ struct Adjacency {
 
 impl Adjacency {
     fn from_snapshot(snapshot: &Snapshot) -> Self {
-        let mut graph = BTreeMap::new();
-        let mut reversed: BTreeMap<_, Vec<_>> =
+        let mut graph: BTreeMap<Handle, Vec<Handle>> = BTreeMap::new();
+        let mut reversed: BTreeMap<Handle, Vec<Handle>> =
             snapshot.objects.keys().copied().map(|handle| (handle, Vec::new())).collect();
         for (&source, object) in &snapshot.objects {
             let targets: BTreeSet<_> = object.edges.iter().flatten().copied()
@@ -64,6 +64,32 @@ impl Adjacency {
                 reversed.get_mut(&target).unwrap().push(source);
             }
             graph.insert(source, targets.into_iter().collect());
+        }
+        // Conditional slots are retaining relations too. For structural cycle
+        // discovery, each active slot contributes dependency edges from its
+        // holder and its key to its value. The precise liveness decision (the
+        // conjunctive fixed point) lives in Snapshot::reachability; this graph
+        // is an over-approximation used only for component condensation.
+        for conditional in &snapshot.conditionals {
+            let Some(value) = conditional.value else { continue };
+            if !snapshot.objects.contains_key(&value) {
+                continue;
+            }
+            for condition in [conditional.holder, conditional.key] {
+                if !snapshot.objects.contains_key(&condition) {
+                    continue;
+                }
+                graph.entry(condition).or_default().push(value);
+                reversed.entry(value).or_default().push(condition);
+            }
+        }
+        for targets in graph.values_mut() {
+            targets.sort_unstable();
+            targets.dedup();
+        }
+        for incoming in reversed.values_mut() {
+            incoming.sort_unstable();
+            incoming.dedup();
         }
         Self { graph, reversed }
     }
