@@ -240,10 +240,20 @@ impl RootTable {
 }
 
 impl Runtime {
+    /// Barrier hook shared by every successful root table mutation. The
+    /// incremental marker re-reads all strong targets on its next segment
+    /// instead of trusting the seed it captured at cycle begin.
+    fn note_root_change(&mut self) {
+        if let Some(cycle) = self.incremental.as_mut() {
+            cycle.note_root_change();
+        }
+    }
+
     pub fn open_scope(&mut self, parent: Option<ScopeId>) -> Result<ScopeId> {
         let revision = self.next_revision()?;
         let id = self.roots.open(parent)?;
         self.revision = revision;
+        self.note_root_change();
         Ok(id)
     }
 
@@ -251,6 +261,7 @@ impl Runtime {
         let revision = self.next_revision()?;
         let closed = self.roots.close(scope)?;
         self.revision = revision;
+        self.note_root_change();
         Ok(closed)
     }
 
@@ -267,6 +278,7 @@ impl Runtime {
         let revision = self.next_revision()?;
         let id = self.roots.add(target, scope)?;
         self.revision = revision;
+        self.note_root_change();
         Ok(id)
     }
 
@@ -283,6 +295,7 @@ impl Runtime {
         let revision = self.next_revision()?;
         let previous = self.roots.replace(id, next)?;
         self.revision = revision;
+        self.note_root_change();
         Ok(previous)
     }
 
@@ -290,6 +303,7 @@ impl Runtime {
         let revision = self.next_revision()?;
         let previous = self.roots.transfer(id, scope)?;
         self.revision = revision;
+        self.note_root_change();
         Ok(previous)
     }
 
@@ -297,6 +311,7 @@ impl Runtime {
         let revision = self.next_revision()?;
         let target = self.roots.remove(id)?;
         self.revision = revision;
+        self.note_root_change();
         Ok(target)
     }
 
@@ -305,6 +320,7 @@ impl Runtime {
         let revision = self.next_revision()?;
         let pin = self.roots.pin(target, location)?;
         self.revision = revision;
+        self.note_root_change();
         Ok(pin)
     }
 
@@ -320,6 +336,7 @@ impl Runtime {
         let revision = self.next_revision()?;
         let target = self.roots.unpin(pin)?;
         self.revision = revision;
+        self.note_root_change();
         Ok(target)
     }
 }

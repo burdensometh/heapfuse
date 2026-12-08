@@ -43,6 +43,26 @@ comparison or invalid address leaves bytes and edges unchanged. For exclusive
 access across host threads, `barrier::shared` provides a mutex-backed runtime
 and optimistic edits guarded by observations or a revision.
 
+A major collection can run as a segmented, interleaved cycle instead of one
+safepoint. `begin_incremental_collection` opens a full-collection marker, and
+each `mark_step(slot_budget)` reads at most that many strong edge slots; gray
+objects keep a per-object scan cursor, so one high-fanout object is suspended
+mid-array and resumed on the next call. Normal batches, root changes, and
+allocations remain valid while the cycle is open. The write barrier re-grays a
+fully scanned source when one of its edges is stored, arms a root reseed on
+root table changes, and marks new allocations on arrival. Pure byte writes
+carry no references and never rescan an edge; rejected batches validate before
+mutating, so neither can move the marking basis. `commit_incremental_collection`
+performs an exact final closure at the quiet safepoint through the same
+segmented engine, so the committed result equals a full collection at the
+commit revision: newly reachable chains survive and objects that lost their
+last root or edge are retired, with promotion, optional compaction, remembered
+set, and weak clearing handled exactly as in `collect`. Retirement and weak
+invalidations are not published before the commit;
+`cancel_incremental_collection` discards the marker and leaves the next
+ordinary collection unaffected. `IncrementalProgress` reports segment and
+cycle counters, including rescans, root reseeds, and allocations born marked.
+
 Direct compaction is independent of tracing. It preserves live handles,
 payloads, alignment, and fixed locations. Plans are tied to a heap revision
 and become stale on intervening heap changes. The collector can also compact
@@ -65,6 +85,7 @@ has no package dependencies.
 cargo build --frozen --all-targets
 cargo test --frozen --all-targets
 cargo run --frozen --bin heapfuse-demo -- run
+cargo run --frozen --bin heapfuse-demo -- incremental
 cargo run --frozen --quiet --bin heapfuse-demo -- fixture | diff -u fixtures/retired-weak.hf1 -
 ```
 
@@ -74,4 +95,8 @@ reads payload bytes through a relocated child handle. Expected output:
 ```text
 round=1 retired=2 moved=2 weak_cleared=1 live=3 child_offset=24 audit=pass
 ```
+
+The incremental demo opens a segmented major collection, edits a scanned
+object's edges, withdraws a root between bounded steps, and shows that
+cancellation publishes nothing before an ordinary collection runs normally.
 

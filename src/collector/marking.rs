@@ -17,6 +17,28 @@ pub struct MarkWork {
     pub marked_objects: usize,
     pub traced_slots: usize,
     pub peak_pending: usize,
+    /// Segment bookkeeping for incremental major collection. Zero for the
+    /// one-shot marker used by ordinary collections.
+    pub incremental_steps: usize,
+    pub rescanned_objects: usize,
+    pub root_reseeds: usize,
+    pub allocations_born_marked: usize,
+}
+
+impl MarkWork {
+    pub(crate) fn add(&mut self, other: MarkWork) {
+        self.roots_examined += other.roots_examined;
+        self.remembered_sources_examined += other.remembered_sources_examined;
+        self.remembered_slots_examined += other.remembered_slots_examined;
+        self.marked_objects = self.marked_objects.max(other.marked_objects);
+        self.traced_slots += other.traced_slots;
+        self.peak_pending = self.peak_pending.max(other.peak_pending);
+        self.incremental_steps += other.incremental_steps;
+        self.rescanned_objects += other.rescanned_objects;
+        self.allocations_born_marked += other.allocations_born_marked;
+        // A reseed observed by either half is a reseed of the combined cycle.
+        self.root_reseeds = self.root_reseeds.max(other.root_reseeds);
+    }
 }
 
 pub(super) struct MarkResult {

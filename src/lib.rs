@@ -15,7 +15,9 @@ pub mod roots;
 use std::{error::Error as StdError, fmt};
 
 pub use barrier::{Batch, MutationReceipt, RememberedEdge};
-pub use collector::{CollectionKind, CollectionOptions, CollectionReport, FaultPoint, MovePlan};
+pub use collector::{
+    CollectionKind, CollectionOptions, CollectionReport, FaultPoint, IncrementalProgress, MovePlan,
+};
 pub use heap::{Allocation, Generation, Handle, Location, ObjectInfo, SpaceStats};
 pub use references::{WeakEvent, WeakId};
 pub use roots::{PinId, RootId, ScopeId};
@@ -133,6 +135,7 @@ pub struct Runtime {
     pub(crate) roots: roots::RootTable,
     pub(crate) remembered: barrier::RememberedSet,
     pub(crate) weak: references::WeakTable,
+    pub(crate) incremental: Option<collector::IncrementalCycle>,
     config: Config,
     id: u64,
     revision: u64,
@@ -154,6 +157,7 @@ impl Runtime {
             roots: roots::RootTable::default(),
             remembered: barrier::RememberedSet::default(),
             weak: references::WeakTable::default(),
+            incremental: None,
             config,
             id,
             revision: 0,
@@ -187,6 +191,11 @@ impl Runtime {
         let revision = self.next_revision()?;
         let handle = self.arena.allocate(allocation)?;
         self.revision = revision;
+        // A concurrent marker must never collect an object the mutator is
+        // still initializing: allocations during an open cycle are born gray.
+        if let Some(cycle) = self.incremental.as_mut() {
+            cycle.note_allocation(handle)?;
+        }
         Ok(handle)
     }
 

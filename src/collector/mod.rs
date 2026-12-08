@@ -1,4 +1,5 @@
 mod controller;
+mod incremental;
 mod marking;
 mod policy;
 
@@ -11,6 +12,8 @@ use crate::{
 };
 
 pub use controller::{Controller, ControllerConfig, ControllerStats, CycleSample, Recommendation, Trigger};
+pub use incremental::IncrementalProgress;
+pub(crate) use incremental::IncrementalCycle;
 pub use marking::MarkWork;
 pub use policy::{AllocationOutcome, AllocationPressure, CollectionPolicy, PressureDecision};
 
@@ -158,12 +161,33 @@ fn age_young(arena: &mut Arena, marked: &BTreeSet<Handle>, threshold: u32) -> Re
     Ok(promoted)
 }
 
+/// Next-state components built before any live state is replaced. A fault
+/// leaves the runtime untouched because publication happens only in `publish`.
+pub(crate) struct PreparedCollection {
+    kind: CollectionKind,
+    before: SpaceStats,
+    arena: Arena,
+    remembered: RememberedSet,
+    weak: crate::references::WeakTable,
+    weak_cleared: Vec<WeakEvent>,
+    retired: BTreeSet<Handle>,
+    traced: BTreeSet<Handle>,
+    promoted: Vec<Handle>,
+    relocation: Option<RelocationReport>,
+    work: MarkWork,
+}
+
 impl Runtime {
     pub fn plan_compaction(&self) -> Result<MovePlan> {
         MovePlan::packed(self.id, self.revision, &self.arena, &self.roots.fixed())
     }
 
     pub fn apply_compaction(&mut self, plan: &MovePlan) -> Result<RelocationReport> {
+        if self.incremental.is_some() {
+            return Err(Error::InvalidConfig(
+                "cannot compact while an incremental collection is in progress",
+            ));
+        }
         if plan.heap_id != self.id || plan.revision != self.revision {
             return Err(Error::StalePlan);
         }
@@ -189,18 +213,23 @@ impl Runtime {
         self.apply_compaction(&plan)
     }
 
-    /// A safepoint owns a transaction over arena, remembered edges, and weak
-    /// events. Build all next-state components before replacing live state.
-    pub fn collect(&mut self, options: CollectionOptions) -> Result<CollectionReport> {
-        let revision = self.next_revision()?;
-        let collection = self.collection.checked_add(1).ok_or(Error::IdExhausted("collection"))?;
+    /// Build every next-state component from a finished mark. The marker may
+    /// be the one-shot tracer or the segmented incremental marker; retirement,
+    /// promotion, layout, remembered-set, and weak handling are identical.
+    pub(crate) fn prepare_publish(
+        &mut self,
+        options: CollectionOptions,
+        revision: u64,
+        collection: u64,
+        marked: BTreeSet<Handle>,
+        work: MarkWork,
+    ) -> Result<PreparedCollection> {
         let before = self.arena.stats();
-        let mark = marking::trace(&self.arena, &self.roots, &self.remembered, options.kind)?;
         options.checkpoint(FaultPoint::AfterMark)?;
 
         let retired: BTreeSet<_> = self.arena.objects().filter_map(|object| {
             let collects_object = options.kind == CollectionKind::Full || object.generation == Generation::Young;
-            (collects_object && !mark.handles.contains(&object.handle)).then_some(object.handle)
+            (collects_object && !marked.contains(&object.handle)).then_some(object.handle)
         }).collect();
 
         let mut arena = self.arena.clone();
@@ -208,7 +237,7 @@ impl Runtime {
             arena.retire(handle)?;
         }
         options.checkpoint(FaultPoint::AfterRetirement)?;
-        let promoted = age_young(&mut arena, &mark.handles, self.config.promotion_age)?;
+        let promoted = age_young(&mut arena, &marked, self.config.promotion_age)?;
         let relocation = if options.compact {
             let before = arena.stats();
             let plan = MovePlan::packed(self.id, self.revision, &arena, &self.roots.fixed())?;
@@ -231,19 +260,53 @@ impl Runtime {
         let weak_cleared = weak.clear_retired(&retired, collection);
         options.checkpoint(FaultPoint::BeforePublish)?;
 
-        let report = CollectionReport {
+        Ok(PreparedCollection {
             kind: options.kind,
+            before,
+            arena,
+            remembered,
+            weak,
+            weak_cleared,
+            retired,
+            traced: marked,
+            promoted,
+            relocation,
+            work,
+        })
+    }
+
+    pub(crate) fn publish(
+        &mut self,
+        prepared: PreparedCollection,
+        revision: u64,
+        collection: u64,
+    ) -> Result<CollectionReport> {
+        let PreparedCollection {
+            kind,
+            before,
+            arena,
+            remembered,
+            weak,
+            weak_cleared,
+            retired,
+            traced,
+            promoted,
+            relocation,
+            work,
+        } = prepared;
+        let report = CollectionReport {
+            kind,
             collection,
             from_revision: self.revision,
             to_revision: revision,
             before,
             after: arena.stats(),
-            traced: mark.handles.into_iter().collect(),
+            traced: traced.into_iter().collect(),
             retired: retired.into_iter().collect(),
             promoted,
             weak_cleared,
             relocation,
-            mark_work: mark.work,
+            mark_work: work,
         };
         self.arena = arena;
         self.remembered = remembered;
@@ -251,6 +314,24 @@ impl Runtime {
         self.revision = revision;
         self.collection = collection;
         Ok(report)
+    }
+
+    /// A safepoint owns a transaction over arena, remembered edges, and weak
+    /// events. Build all next-state components before replacing live state.
+    pub fn collect(&mut self, options: CollectionOptions) -> Result<CollectionReport> {
+        if self.incremental.is_some() {
+            return Err(Error::InvalidConfig(
+                "an incremental collection is in progress; commit or cancel it first",
+            ));
+        }
+        let revision = self.next_revision()?;
+        let collection = self
+            .collection
+            .checked_add(1)
+            .ok_or(Error::IdExhausted("collection"))?;
+        let mark = marking::trace(&self.arena, &self.roots, &self.remembered, options.kind)?;
+        let prepared = self.prepare_publish(options, revision, collection, mark.handles, mark.work)?;
+        self.publish(prepared, revision, collection)
     }
 }
 

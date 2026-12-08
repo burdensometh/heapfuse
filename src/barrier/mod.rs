@@ -221,6 +221,13 @@ impl<'a> Prepared<'a> {
             if object.generation == Generation::Old {
                 old_sources.insert(source);
             }
+            // Incremental-marking write barrier. Validation ran before any
+            // mutation, so a failed batch never reaches this loop. Pure byte
+            // writes are committed separately and deliberately carry no hook:
+            // payload bytes contain no edges for the marker to re-read.
+            if let Some(cycle) = runtime.incremental.as_mut() {
+                cycle.note_edge_store(source, target).expect("handles were validated");
+            }
         }
         for (range, bytes) in self.writes {
             runtime.arena.write_at(range, bytes);
