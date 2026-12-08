@@ -133,6 +133,7 @@ pub struct Runtime {
     pub(crate) roots: roots::RootTable,
     pub(crate) remembered: barrier::RememberedSet,
     pub(crate) weak: references::WeakTable,
+    pub(crate) slot_meter: heap::SlotReadMeter,
     config: Config,
     id: u64,
     revision: u64,
@@ -154,6 +155,7 @@ impl Runtime {
             roots: roots::RootTable::default(),
             remembered: barrier::RememberedSet::default(),
             weak: references::WeakTable::default(),
+            slot_meter: heap::SlotReadMeter::default(),
             config,
             id,
             revision: 0,
@@ -171,6 +173,23 @@ impl Runtime {
 
     pub fn collection_number(&self) -> u64 {
         self.collection
+    }
+
+    /// Cumulative number of old-object edge-slot cells actually inspected by
+    /// the sparse write barrier and young-collection remembered-set paths.
+    ///
+    /// This counter instruments real cell reads and promotion slot walks; it
+    /// is not the total number of slots allocated. Measure deltas around a
+    /// mutation or collection to obtain the per-operation read count, which
+    /// should agree with `MutationReceipt::remembered_slots_examined` and
+    /// `MarkWork::remembered_slots_examined` for the corresponding window.
+    pub fn edge_slot_read_count(&self) -> u64 {
+        self.slot_meter.count()
+    }
+
+    /// Reset the cumulative old-edge-slot read meter.
+    pub fn reset_edge_slot_read_count(&mut self) {
+        self.slot_meter.reset()
     }
 
     fn next_revision(&self) -> Result<u64> {

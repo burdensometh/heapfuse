@@ -5,7 +5,6 @@ mod policy;
 use std::collections::BTreeSet;
 
 use crate::{
-    barrier::RememberedSet,
     heap::Arena,
     Error, Generation, Handle, Location, Result, Runtime, SpaceStats, WeakEvent,
 };
@@ -195,7 +194,13 @@ impl Runtime {
         let revision = self.next_revision()?;
         let collection = self.collection.checked_add(1).ok_or(Error::IdExhausted("collection"))?;
         let before = self.arena.stats();
-        let mark = marking::trace(&self.arena, &self.roots, &self.remembered, options.kind)?;
+        let mut mark = marking::trace(
+            &self.arena,
+            &self.roots,
+            &self.remembered,
+            options.kind,
+            &mut self.slot_meter,
+        )?;
         options.checkpoint(FaultPoint::AfterMark)?;
 
         let retired: BTreeSet<_> = self.arena.objects().filter_map(|object| {
@@ -226,7 +231,17 @@ impl Runtime {
         };
         options.checkpoint(FaultPoint::AfterLayout)?;
 
-        let remembered = RememberedSet::rebuild(&arena);
+        // Advance the sparse index from the previous one plus this round's
+        // retirement/promotion transitions. Only newly promoted sources are
+        // scanned wholesale; the pre-collection index is cloned and the new
+        // one is published only together with the arena and weak table.
+        let (remembered, promotion_slot_reads) = self.remembered.clone().reconcile_after_collection(
+            &arena,
+            &retired,
+            &promoted,
+            &mut self.slot_meter,
+        )?;
+        mark.work.remembered_slots_examined += promotion_slot_reads;
         let mut weak = self.weak.clone();
         let weak_cleared = weak.clear_retired(&retired, collection);
         options.checkpoint(FaultPoint::BeforePublish)?;

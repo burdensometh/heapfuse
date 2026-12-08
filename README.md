@@ -75,3 +75,33 @@ reads payload bytes through a relocated child handle. Expected output:
 round=1 retired=2 moved=2 weak_cleared=1 live=3 child_offset=24 audit=pass
 ```
 
+## Sparse remembered set and read accounting
+
+Old-to-young edges live in a sparse index keyed by `(old source, slot)`; an
+old object's thousands of unused or old-to-old slots are never scanned for a
+single-slot edit or a young collection. A batch updates only the touched
+slot's index entry after whole-batch validation succeeds, so a failed batch
+leaves arena and index unchanged. Young marking reads exactly the currently
+remembered slots (one real cell read per entry); a young object promoted to
+old is allowed one scan of its own slot table to index its remaining
+old-to-young edges, and entries whose target retires or promotes are pruned
+by identity during the collection commit. Several slots may point at the same
+young target: each slot is an independent entry, so deleting one edge keeps
+the target until the last entry is removed, and the next young collection
+reclaims it and publishes the weak event.
+
+`MutationReceipt::remembered_slots_examined` and
+`MarkWork::remembered_slots_examined` count instrumented real old-slot reads,
+and `Runtime::edge_slot_read_count()` exposes the cumulative meter (use
+deltas around an operation). The contract is proved by
+`tests/runtime.rs::sparse_remembered_reads_bounded_by_written_and_remembered_slots`
+(the 4096-slot / two-cross-edge sample: one edit and the following young GC
+each read one old slot, well under the 128 bound, with an independent live
+graph path and weak event), plus atomic-failure and cross-promotion-round
+tests and a deterministic mixed-batch consistency stress test. The same
+evidence is printed by the runnable proof:
+
+```sh
+cargo run --frozen --example sparse_proof
+```
+

@@ -121,6 +121,32 @@ pub(crate) struct Object {
     pub edges: Vec<Option<Handle>>,
 }
 
+/// Instrumented count of old-object edge-slot cells actually inspected by
+/// the sparse write barrier and young-collection remembered-set paths.
+///
+/// Every increment is backed by a real `edges[slot]` cell read or by a real
+/// walk of a promoted object's slot table; the counter is never initialized
+/// from an object's total slot count. Operations report deltas so a proof can
+/// tie a receipt or mark-work figure to the same physical reads.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SlotReadMeter {
+    old_edge_slot_reads: u64,
+}
+
+impl SlotReadMeter {
+    pub(crate) fn record(&mut self, slots: u64) {
+        self.old_edge_slot_reads = self.old_edge_slot_reads.saturating_add(slots);
+    }
+
+    pub(crate) fn count(&self) -> u64 {
+        self.old_edge_slot_reads
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.old_edge_slot_reads = 0;
+    }
+}
+
 impl Object {
     pub fn info(&self) -> ObjectInfo {
         ObjectInfo {
@@ -259,6 +285,27 @@ impl Arena {
             slot,
             len: object.edges.len(),
         })
+    }
+
+    /// Read one edge slot through the sparse barrier's accounting chokepoint.
+    /// The inspection is counted only when the source is old, matching the
+    /// "old edge slots examined" metric used by receipts and mark work.
+    pub(crate) fn read_edge_slot(
+        &self,
+        source: Handle,
+        slot: usize,
+        meter: &mut SlotReadMeter,
+    ) -> Result<Option<Handle>> {
+        let object = self.get(source)?;
+        let value = object.edges.get(slot).copied().ok_or(Error::EdgeOutOfBounds {
+            source,
+            slot,
+            len: object.edges.len(),
+        })?;
+        if object.generation == Generation::Old {
+            meter.record(1);
+        }
+        Ok(value)
     }
 
     pub fn retire(&mut self, handle: Handle) -> Result<()> {

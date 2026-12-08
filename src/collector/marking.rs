@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, VecDeque};
 
 use crate::{
     barrier::RememberedSet,
-    heap::Arena,
+    heap::{Arena, SlotReadMeter},
     roots::RootTable,
     Generation, Handle, Result,
 };
@@ -63,15 +63,24 @@ impl<'a> Marker<'a> {
         Ok(())
     }
 
-    fn seed_remembered(&mut self, remembered: &RememberedSet) -> Result<()> {
-        for source in remembered.source_handles() {
-            let object = self.arena.get(source)?;
-            self.work.remembered_sources_examined += 1;
-            self.work.remembered_slots_examined += object.edges.len();
-            for &target in object.edges.iter().flatten() {
-                self.discover(target)?;
-            }
+    fn seed_remembered(
+        &mut self,
+        remembered: &RememberedSet,
+        meter: &mut SlotReadMeter,
+    ) -> Result<()> {
+        let mut sources = BTreeSet::new();
+        // Sparse remembered-set walk: read exactly the indexed old slots
+        // instead of scanning each source's whole edge table. The stored
+        // entry names the slot; the cell read below is the real inspection
+        // that backs remembered_slots_examined.
+        for edge in remembered.edges() {
+            sources.insert(edge.source);
+            let actual = self.arena.read_edge_slot(edge.source, edge.slot, meter)?;
+            self.work.remembered_slots_examined += 1;
+            let target = actual.or(Some(edge.target)).expect("remembered edge carries a target");
+            self.discover(target)?;
         }
+        self.work.remembered_sources_examined += sources.len();
         Ok(())
     }
 
@@ -93,11 +102,12 @@ pub(super) fn trace(
     roots: &RootTable,
     remembered: &RememberedSet,
     kind: CollectionKind,
+    meter: &mut SlotReadMeter,
 ) -> Result<MarkResult> {
     let mut marker = Marker::new(arena, kind);
     marker.seed_roots(roots)?;
     if kind == CollectionKind::Young {
-        marker.seed_remembered(remembered)?;
+        marker.seed_remembered(remembered, meter)?;
     }
     marker.finish()
 }
