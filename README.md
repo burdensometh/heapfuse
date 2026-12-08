@@ -49,6 +49,32 @@ and become stale on intervening heap changes. The collector can also compact
 as part of a single collection commit. When an injected fault interrupts
 that operation, the pre-collection state remains available.
 
+A host can reserve an aligned physical window for its next allocation with
+`Runtime::reserve_window(WindowRequest::new(start, size).aligned(alignment))`.
+The transaction relocates every live movable object intersecting the span to
+free extents completely outside it; objects wholly outside the window keep
+their addresses, and pinned objects never move. The window is carved out of
+the allocator's free ranges and treated as a barrier by direct and
+collection-driven compaction, and its bytes are not counted as live objects.
+The holder finishes with `Runtime::allocate_window(id, Allocation)` (placed at
+the first alignment-compatible offset inside the span; the lease is consumed
+and any tail returns to the free pool) or abandons it with
+`Runtime::release_window(id)`. A blocked span (it intersects a pin), a
+request or completion that does not fit, an evacuation with no external room,
+or an unknown/consumed window id fails atomically: the heap and any active
+leases are unchanged. `Runtime::byte_window(range)` reports
+`WindowCell::Reserved(WindowId)` extents and `SpaceStats.reserved` accounts
+for held bytes; snapshots carry `reservations` and the `V` record in the
+`HEAPFUSE/1` format. `tests/window_reservation.rs` proves the behavior with
+multiple pinned objects, objects crossing both window edges, post-reservation
+normal allocation, direct and full compacting collection (including an
+injected fault), holder completion, release, and every failure path. The
+`reserve` demo mode runs the same scenario:
+
+```text
+reserve=pass window=40..80 fixed=2 moved=3 normal_offset=192 compact=pass held_offset=40
+```
+
 The crate exposes optional record layouts, precise guest stack frames,
 collection policy, and bounded fan-out for weak observer events. Inspection
 captures immutable snapshots, derives retention paths and components from raw
@@ -65,6 +91,7 @@ has no package dependencies.
 cargo build --frozen --all-targets
 cargo test --frozen --all-targets
 cargo run --frozen --bin heapfuse-demo -- run
+cargo run --frozen --bin heapfuse-demo -- reserve
 cargo run --frozen --quiet --bin heapfuse-demo -- fixture | diff -u fixtures/retired-weak.hf1 -
 ```
 
@@ -73,5 +100,13 @@ reads payload bytes through a relocated child handle. Expected output:
 
 ```text
 round=1 retired=2 moved=2 weak_cleared=1 live=3 child_offset=24 audit=pass
+```
+
+The `reserve` demo exercises aligned-window reservation, edge-crossing
+evacuation, pinned-object preservation, allocation exclusion, compaction
+barriers, and holder completion. Expected output:
+
+```text
+reserve=pass window=40..80 fixed=2 moved=3 normal_offset=192 compact=pass held_offset=40
 ```
 

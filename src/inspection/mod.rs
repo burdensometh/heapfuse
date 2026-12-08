@@ -51,6 +51,14 @@ pub struct PinImage {
     pub location: Location,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReservationImage {
+    pub id: u64,
+    pub start: usize,
+    pub end: usize,
+    pub alignment: usize,
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct WeakImage {
     pub id: u64,
@@ -77,6 +85,7 @@ pub struct Snapshot {
     pub events: Vec<EventImage>,
     pub remembered: Vec<RememberedEdge>,
     pub free: Vec<Range<usize>>,
+    pub reservations: Vec<ReservationImage>,
 }
 
 impl Runtime {
@@ -125,6 +134,17 @@ impl Runtime {
             }).collect(),
             remembered: self.remembered.edges().collect(),
             free: self.arena.free_ranges().collect(),
+            reservations: self
+                .arena
+                .reservation_records()
+                .values()
+                .map(|record| ReservationImage {
+                    id: record.id.value(),
+                    start: record.range.start,
+                    end: record.range.end,
+                    alignment: record.alignment,
+                })
+                .collect(),
         }
     }
 
@@ -135,6 +155,9 @@ impl Runtime {
         self.weak.validate()?;
         if !self.arena.free_is_zeroed() {
             return Err(Error::Invariant("free arena bytes contain data".into()));
+        }
+        if !self.arena.reserved_is_zeroed() {
+            return Err(Error::Invariant("reserved window bytes contain data".into()));
         }
         let problems = self.snapshot().invariants();
         if problems.is_empty() {
@@ -161,7 +184,54 @@ impl Snapshot {
         self.check_graph(&mut issues);
         self.check_roots(&mut issues);
         self.check_observers(&mut issues);
+        self.check_reservations(&mut issues);
         issues
+    }
+
+    fn check_reservations(&self, issues: &mut Vec<String>) {
+        use std::collections::BTreeSet;
+
+        let mut ids = BTreeSet::new();
+        let mut ranges = Vec::new();
+        for reservation in &self.reservations {
+            if reservation.id == 0 || !ids.insert(reservation.id) {
+                issues.push(format!(
+                    "invalid or duplicate window reservation {}",
+                    reservation.id
+                ));
+            }
+            let valid_extent = reservation.start < reservation.end
+                && reservation.end <= self.config.capacity
+                && reservation.alignment.is_power_of_two()
+                && reservation.start % reservation.alignment == 0;
+            if !valid_extent {
+                issues.push(format!(
+                    "reservation {} has invalid extent {}..{} aligned to {}",
+                    reservation.id, reservation.start, reservation.end, reservation.alignment
+                ));
+            }
+            for object in self.objects.values() {
+                let location = object.info.location;
+                let overlaps_object = reservation.start < location.end().unwrap_or(usize::MAX)
+                    && location.offset < reservation.end;
+                if overlaps_object {
+                    issues.push(format!(
+                        "reservation {} overlaps object {} at {:?}",
+                        reservation.id, object.info.handle, location
+                    ));
+                }
+            }
+            ranges.push(reservation.start..reservation.end);
+        }
+        ranges.sort_unstable_by_key(|range| range.start);
+        for pair in ranges.windows(2) {
+            if pair[0].end > pair[1].start {
+                issues.push(format!(
+                    "reservations overlap at {:?} and {:?}",
+                    pair[0], pair[1]
+                ));
+            }
+        }
     }
 
     fn check_roots(&self, issues: &mut Vec<String>) {

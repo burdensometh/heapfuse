@@ -1,12 +1,15 @@
 use std::ops::Range;
 
-use crate::{Error, Handle, Location, Result, Runtime};
+use crate::{Error, Handle, Location, Result, Runtime, WindowId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WindowCell {
     Free,
     Movable(Handle),
     Pinned(Handle),
+    /// Bytes held by an active window reservation. The span is neither free
+    /// for ordinary allocation nor a live object.
+    Reserved(WindowId),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -22,11 +25,16 @@ pub struct ByteWindow {
     pub free_bytes: usize,
     pub movable_bytes: usize,
     pub pinned_bytes: usize,
+    pub reserved_bytes: usize,
 }
 
 impl ByteWindow {
     pub fn occupied_bytes(&self) -> usize {
         self.movable_bytes + self.pinned_bytes
+    }
+
+    pub fn reserved_or_occupied_bytes(&self) -> usize {
+        self.movable_bytes + self.pinned_bytes + self.reserved_bytes
     }
 
     pub fn occupancy_at(&self, offset: usize) -> Option<WindowCell> {
@@ -52,22 +60,35 @@ pub struct PinPartition {
 
 impl Runtime {
     /// Physical ownership clipped to a caller-selected interval. The view
-    /// includes alignment gaps and respects duplicate pin leases.
+    /// includes alignment gaps, active reservations, and respects duplicate
+    /// pin leases.
     pub fn byte_window(&self, range: Range<usize>) -> Result<ByteWindow> {
         if range.start > range.end || range.end > self.config.capacity {
             return Err(Error::Invariant(format!("invalid byte window {range:?}")));
         }
-        let (mut extents, free_bytes, movable_bytes, pinned_bytes) = self.window_cells(&range);
+        let (mut extents, free_bytes, movable_bytes, pinned_bytes, reserved_bytes) =
+            self.window_cells(&range);
         extents.sort_unstable_by_key(|extent| extent.range.start);
-        Ok(ByteWindow { range, extents, free_bytes, movable_bytes, pinned_bytes })
+        Ok(ByteWindow {
+            range,
+            extents,
+            free_bytes,
+            movable_bytes,
+            pinned_bytes,
+            reserved_bytes,
+        })
     }
 
-    fn window_cells(&self, range: &Range<usize>) -> (Vec<WindowExtent>, usize, usize, usize) {
+    fn window_cells(
+        &self,
+        range: &Range<usize>,
+    ) -> (Vec<WindowExtent>, usize, usize, usize, usize) {
         let fixed = self.roots.fixed();
         let mut extents = Vec::new();
         let mut free_bytes = 0;
         let mut movable_bytes = 0;
         let mut pinned_bytes = 0;
+        let mut reserved_bytes = 0;
         for free in self.arena.free_ranges() {
             if let Some(inside) = intersect(range, &free) {
                 free_bytes += inside.len();
@@ -86,7 +107,16 @@ impl Runtime {
                 extents.push(WindowExtent { range: inside, cell });
             }
         }
-        (extents, free_bytes, movable_bytes, pinned_bytes)
+        for lease in self.arena.window_leases() {
+            if let Some(inside) = intersect(range, &lease.range) {
+                reserved_bytes += inside.len();
+                extents.push(WindowExtent {
+                    range: inside,
+                    cell: WindowCell::Reserved(lease.id),
+                });
+            }
+        }
+        (extents, free_bytes, movable_bytes, pinned_bytes, reserved_bytes)
     }
 
     /// Report the gaps between fixed objects in physical order, including

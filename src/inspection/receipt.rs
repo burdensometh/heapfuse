@@ -200,6 +200,25 @@ fn complement(snapshot: &Snapshot) -> Vec<std::ops::Range<usize>> {
     if end < snapshot.config.capacity {
         holes.push(end..snapshot.config.capacity);
     }
+    // Active reservation windows are absent from the allocator's free map
+    // despite owning no object; remove them from the object-complement gaps.
+    for reservation in &snapshot.reservations {
+        let cut = reservation.start..reservation.end;
+        let mut remaining = Vec::with_capacity(holes.len() + 1);
+        for hole in holes {
+            if cut.end <= hole.start || hole.end <= cut.start {
+                remaining.push(hole);
+            } else {
+                if hole.start < cut.start {
+                    remaining.push(hole.start..cut.start);
+                }
+                if cut.end < hole.end {
+                    remaining.push(cut.end..hole.end);
+                }
+            }
+        }
+        holes = remaining;
+    }
     holes
 }
 

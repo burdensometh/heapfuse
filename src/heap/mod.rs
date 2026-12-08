@@ -1,12 +1,17 @@
 mod forecast;
 mod ranges;
 pub mod records;
+mod reservation;
 mod windows;
 
 pub use forecast::{AllocationForecast, RegionAddresses, RegionFit};
+pub use reservation::{
+    ReservedWindow, WindowHandle, WindowId, WindowLease, WindowMove, WindowRequest,
+    WindowReservation, ReservationId,
+};
 pub use windows::{ByteWindow, PinIsland, PinPartition, WindowCell, WindowExtent};
 
-use std::{collections::BTreeSet, fmt, ops::Range, str::FromStr};
+use std::{collections::{BTreeMap, BTreeSet}, fmt, ops::Range, str::FromStr};
 
 use crate::{Error, Result};
 use ranges::{align_up, FreeRanges};
@@ -105,6 +110,9 @@ pub struct SpaceStats {
     pub capacity: usize,
     pub allocated: usize,
     pub free: usize,
+    /// Bytes held by active window reservations. Reservations are neither live
+    /// objects nor allocator free space until the holder completes or releases.
+    pub reserved: usize,
     pub largest_free: usize,
     pub free_ranges: usize,
     pub young_bytes: usize,
@@ -145,6 +153,8 @@ pub(crate) struct Arena {
     slots: Vec<Slot>,
     reusable: BTreeSet<u32>,
     free: FreeRanges,
+    reservations: BTreeMap<WindowId, reservation::ReservationRecord>,
+    next_window: u64,
 }
 
 impl Arena {
@@ -161,6 +171,8 @@ impl Arena {
             slots: Vec::new(),
             reusable: BTreeSet::new(),
             free: FreeRanges::new(capacity),
+            reservations: BTreeMap::new(),
+            next_window: 0,
         })
     }
 
@@ -182,6 +194,41 @@ impl Arena {
             alignment,
             free: self.free.bytes(),
         })?;
+        let location = Location { offset, size, alignment };
+        self.insert_object(location, request.edge_slots, request.bytes)
+    }
+
+    /// Place an object at an exact, already validated offset. Used when a
+    /// reservation holder completes an allocation inside its window; the
+    /// caller has already returned the window span to the free pool.
+    pub(crate) fn allocate_at(
+        &mut self,
+        offset: usize,
+        request: Allocation<'_>,
+    ) -> Result<Handle> {
+        let size = request.bytes.len();
+        let alignment = request.alignment;
+        if size == 0 {
+            return Err(Error::InvalidSize(size));
+        }
+        if !alignment.is_power_of_two() {
+            return Err(Error::InvalidAlignment(alignment));
+        }
+        if offset % alignment != 0 {
+            return Err(Error::Invariant(format!(
+                "offset {offset} is not aligned to {alignment}"
+            )));
+        }
+        let location = Location { offset, size, alignment };
+        self.insert_object(location, request.edge_slots, request.bytes)
+    }
+
+    fn insert_object(
+        &mut self,
+        location: Location,
+        edge_slots: usize,
+        bytes: &[u8],
+    ) -> Result<Handle> {
         let reusable = self.reusable.first().copied();
         let slot = match reusable {
             Some(slot) => slot,
@@ -189,17 +236,16 @@ impl Arena {
         };
         let stamp = reusable.map_or(1, |slot| self.slots[slot as usize].stamp);
         let handle = Handle::from_parts(slot, stamp);
-        let location = Location { offset, size, alignment };
         let object = Object {
             handle,
             location,
             generation: Generation::Young,
             age: 0,
-            edges: vec![None; request.edge_slots],
+            edges: vec![None; edge_slots],
         };
 
         self.free.occupy(location.range())?;
-        self.bytes[location.range()].copy_from_slice(request.bytes);
+        self.bytes[location.range()].copy_from_slice(bytes);
         if reusable.is_some() {
             self.reusable.remove(&slot);
             self.slots[slot as usize].object = Some(object);
@@ -280,6 +326,7 @@ impl Arena {
             free: self.free.bytes(),
             largest_free: self.free.largest(),
             free_ranges: self.free.iter().count(),
+            reserved: self.reservations.values().map(|record| record.range.len()).sum(),
             ..SpaceStats::default()
         };
         for object in self.objects() {
@@ -301,30 +348,70 @@ impl Arena {
         self.free.iter().all(|range| self.bytes[range].iter().all(|byte| *byte == 0))
     }
 
-    /// Pack in physical order without crossing a fixed object's extent.
+    /// Reservation spans must contain no leftover payload bytes: evacuation
+    /// rebuilds the image with zeroed non-object regions.
+    pub fn reserved_is_zeroed(&self) -> bool {
+        self.reservations.values().all(|record| {
+            self.bytes[record.range.clone()].iter().all(|byte| *byte == 0)
+        })
+    }
+
+    /// Pack in physical order without crossing a fixed object's extent or an
+    /// active reservation window. Reservations are immovable barriers even
+    /// though they own no object.
     pub fn packed_locations(
         &self,
         fixed: &BTreeSet<Handle>,
     ) -> Result<Vec<(Handle, Location)>> {
-        let mut objects: Vec<_> = self.objects().collect();
-        objects.sort_unstable_by_key(|object| object.location.offset);
+        enum Segment<'a> {
+            Object(&'a Object),
+            Barrier(Range<usize>),
+        }
+
+        let mut segments: Vec<Segment<'_>> = self.objects().map(Segment::Object).collect();
+        segments.extend(
+            self.reservations
+                .values()
+                .map(|record| Segment::Barrier(record.range.clone())),
+        );
+        segments.sort_unstable_by_key(|segment| match segment {
+            Segment::Object(object) => object.location.offset,
+            Segment::Barrier(range) => range.start,
+        });
+
+        let mut placements = Vec::with_capacity(self.objects().count());
         let mut cursor = 0;
-        let mut placements = Vec::with_capacity(objects.len());
-        for object in objects {
-            let old = object.location;
-            let offset = if fixed.contains(&object.handle) {
-                old.offset
-            } else {
-                align_up(cursor, old.alignment).ok_or_else(|| {
-                    Error::Invariant("packed address overflow".into())
-                })?
-            };
-            if offset < cursor || offset > old.offset {
-                return Err(Error::Invariant(format!("cannot pack {}", object.handle)));
+        for segment in segments {
+            match segment {
+                Segment::Barrier(range) => {
+                    if cursor > range.start {
+                        return Err(Error::Invariant(format!(
+                            "packed layout crosses reservation {range:?}"
+                        )));
+                    }
+                    // The packing frontier jumps over the held window; no
+                    // later placement may land inside it.
+                    cursor = range.end;
+                }
+                Segment::Object(object) => {
+                    let old = object.location;
+                    let offset = if fixed.contains(&object.handle) {
+                        old.offset
+                    } else {
+                        align_up(cursor, old.alignment).ok_or_else(|| {
+                            Error::Invariant("packed address overflow".into())
+                        })?
+                    };
+                    if offset < cursor || offset > old.offset {
+                        return Err(Error::Invariant(format!("cannot pack {}", object.handle)));
+                    }
+                    let location = Location { offset, ..old };
+                    cursor = location.end().ok_or_else(|| {
+                        Error::Invariant("packed extent overflow".into())
+                    })?;
+                    placements.push((object.handle, location));
+                }
             }
-            let location = Location { offset, ..old };
-            cursor = location.end().ok_or_else(|| Error::Invariant("packed extent overflow".into()))?;
-            placements.push((object.handle, location));
         }
         Ok(placements)
     }
@@ -350,6 +437,12 @@ impl Arena {
             if source != dest {
                 moves.push((handle, source, dest));
             }
+        }
+        // Active reservation windows are not object placements but must stay
+        // out of the rebuilt free pool, otherwise ordinary allocation or a
+        // later packer could enter them.
+        for record in self.reservations.values() {
+            free.occupy(record.range.clone())?;
         }
         if moves.is_empty() {
             return Ok(());

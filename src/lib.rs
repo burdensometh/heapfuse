@@ -12,11 +12,14 @@ pub mod inspection;
 pub mod references;
 pub mod roots;
 
-use std::{error::Error as StdError, fmt};
+use std::{error::Error as StdError, fmt, ops::Range};
 
 pub use barrier::{Batch, MutationReceipt, RememberedEdge};
 pub use collector::{CollectionKind, CollectionOptions, CollectionReport, FaultPoint, MovePlan};
-pub use heap::{Allocation, Generation, Handle, Location, ObjectInfo, SpaceStats};
+pub use heap::{
+    Allocation, Generation, Handle, Location, ObjectInfo, ReservedWindow, SpaceStats, WindowHandle,
+    WindowId, WindowLease, WindowMove, WindowReservation, WindowRequest, ReservationId,
+};
 pub use references::{WeakEvent, WeakId};
 pub use roots::{PinId, RootId, ScopeId};
 
@@ -60,6 +63,37 @@ pub enum Error {
         line: usize,
         message: String,
     },
+    UnknownWindow(WindowId),
+    WindowUnalignedStart {
+        start: usize,
+        alignment: usize,
+    },
+    WindowRangeOutOfBounds {
+        range: Range<usize>,
+        capacity: usize,
+    },
+    WindowOverlapsReservation {
+        requested: Range<usize>,
+        existing: Range<usize>,
+        id: WindowId,
+    },
+    WindowBlocked {
+        window: Range<usize>,
+        handle: Handle,
+        location: Location,
+    },
+    WindowEvacuationFull {
+        window: Range<usize>,
+        required: usize,
+        free_outside: usize,
+    },
+    WindowAllocationTooLarge {
+        id: WindowId,
+        window: Range<usize>,
+        size: usize,
+        alignment: usize,
+        available: usize,
+    },
 }
 
 impl fmt::Display for Error {
@@ -90,6 +124,31 @@ impl fmt::Display for Error {
             Self::StalePlan => write!(out, "relocation plan is stale or belongs to another heap"),
             Self::Injected(point) => write!(out, "collection interrupted at {point:?}"),
             Self::InvalidSnapshot { line, message } => write!(out, "snapshot line {line}: {message}"),
+            Self::UnknownWindow(id) => write!(out, "unknown or consumed window reservation {id}"),
+            Self::WindowUnalignedStart { start, alignment } => write!(
+                out,
+                "window start {start} is not aligned to {alignment}"
+            ),
+            Self::WindowRangeOutOfBounds { range, capacity } => write!(
+                out,
+                "window {range:?} is outside heap capacity {capacity}"
+            ),
+            Self::WindowOverlapsReservation { requested, existing, id } => write!(
+                out,
+                "requested window {requested:?} overlaps active reservation {id} at {existing:?}"
+            ),
+            Self::WindowBlocked { window, handle, location } => write!(
+                out,
+                "window {window:?} cannot be emptied: fixed object {handle} at {location:?} intersects it"
+            ),
+            Self::WindowEvacuationFull { window, required, free_outside } => write!(
+                out,
+                "window {window:?} evacuation needs {required} bytes outside it but only {free_outside} are free"
+            ),
+            Self::WindowAllocationTooLarge { id, window, size, alignment, available } => write!(
+                out,
+                "allocation of {size} bytes aligned to {alignment} does not fit in reservation {id} at {window:?} ({available} bytes available at the aligned start)"
+            ),
         }
     }
 }

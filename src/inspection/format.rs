@@ -2,7 +2,9 @@ use std::{collections::BTreeMap, fmt::Write, str::{FromStr, SplitAsciiWhitespace
 
 use crate::{barrier::RememberedEdge, Config, Error, Generation, Handle, Location, ObjectInfo, Result};
 
-use super::{EventImage, ObjectImage, PinImage, RootImage, ScopeImage, Snapshot, WeakImage};
+use super::{
+    EventImage, ObjectImage, PinImage, ReservationImage, RootImage, ScopeImage, Snapshot, WeakImage,
+};
 
 const MAGIC: &str = "HEAPFUSE/1";
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -92,6 +94,14 @@ pub fn encode_snapshot(snapshot: &Snapshot) -> String {
             pin.location.size,
             pin.location.alignment
         ).unwrap();
+    }
+    for reservation in &snapshot.reservations {
+        writeln!(
+            output,
+            "V {} {} {} {}",
+            reservation.id, reservation.start, reservation.end, reservation.alignment
+        )
+        .unwrap();
     }
     for entry in &snapshot.weak {
         writeln!(output, "W {} {}", entry.id, display_option(entry.target)).unwrap();
@@ -208,6 +218,7 @@ impl Decoder {
                 events: Vec::new(),
                 remembered: Vec::new(),
                 free: Vec::new(),
+                reservations: Vec::new(),
             },
             limits,
             occupied_bytes: 0,
@@ -233,6 +244,12 @@ impl Decoder {
                 id: line.read("pin identity")?,
                 target: line.read("target")?,
                 location: line.extent()?,
+            }),
+            "V" => self.snapshot.reservations.push(ReservationImage {
+                id: line.read("reservation identity")?,
+                start: line.read("window start")?,
+                end: line.read("window end")?,
+                alignment: line.read("window alignment")?,
             }),
             "W" => self.snapshot.weak.push(WeakImage {
                 id: line.read("weak identity")?,

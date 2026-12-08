@@ -26,6 +26,8 @@ pub struct Fragmentation {
     pub stats: SpaceStats,
     pub holes: Vec<Range<usize>>,
     pub fixed_bytes: usize,
+    /// Bytes held by active window reservations, excluded from `holes`.
+    pub reserved_bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -124,16 +126,46 @@ impl Snapshot {
         if cursor < stats.capacity {
             holes.push(cursor..stats.capacity);
         }
-        if holes != self.free {
+
+        // Reserved windows occupy physical spans without objects. The allocator
+        // removes them from its free-range map, so subtract them from the
+        // complement-derived gaps before comparing with `Snapshot::free`.
+        let reserved_bytes: usize = self.reservations.iter().map(|r| r.end - r.start).sum();
+        let mut free_holes = holes;
+        for reservation in &self.reservations {
+            free_holes = subtract_extent(free_holes, reservation.start..reservation.end);
+        }
+
+        if free_holes != self.free {
             errors.push(LayoutError::FreeRangesMismatch);
         }
         if !errors.is_empty() {
             return Err(errors);
         }
-        stats.free = holes.iter().map(|range| range.len()).sum();
-        stats.largest_free = holes.iter().map(|range| range.len()).max().unwrap_or(0);
-        stats.free_ranges = holes.len();
-        Ok(Fragmentation { stats, holes, fixed_bytes })
+        stats.free = free_holes.iter().map(|range| range.len()).sum();
+        stats.reserved = reserved_bytes;
+        stats.largest_free = free_holes.iter().map(|range| range.len()).max().unwrap_or(0);
+        stats.free_ranges = free_holes.len();
+        Ok(Fragmentation { stats, holes: free_holes, fixed_bytes, reserved_bytes })
     }
+}
+
+/// Remove `cut` from a sorted list of disjoint half-open ranges, splitting any
+/// range that contains the cut into its surviving pieces.
+fn subtract_extent(holes: Vec<Range<usize>>, cut: Range<usize>) -> Vec<Range<usize>> {
+    let mut output = Vec::with_capacity(holes.len() + 2);
+    for hole in holes {
+        if cut.end <= hole.start || hole.end <= cut.start {
+            output.push(hole);
+        } else {
+            if hole.start < cut.start {
+                output.push(hole.start..cut.start);
+            }
+            if cut.end < hole.end {
+                output.push(cut.end..hole.end);
+            }
+        }
+    }
+    output
 }
 
